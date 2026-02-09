@@ -1,0 +1,19 @@
+# Virtual environment
+.venv/
+venv/
+
+# Environment variables
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Database file
+support.db
+
+# VS Code settings
+.vscode/
+
+# OS files
+.DS_Store

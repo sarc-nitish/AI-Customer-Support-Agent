@@ -1,0 +1,8 @@
+Q: How do I check my order status?
+A: Ask the bot for order status and provide your order ID.
+
+Q: Can I cancel my order?
+A: If your order is eligible, the bot can help you cancel it.
+
+Q: What is the refund policy?
+A: Refunds are applicable within 7 days of delivery. Shipped orders are not eligible for refund.
