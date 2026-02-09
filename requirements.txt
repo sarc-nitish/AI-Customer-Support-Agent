@@ -3,6 +3,7 @@ uvicorn
 streamlit
 python-dotenv
 groq
+langgraph
 pypdf
 pillow
 pytesseract
