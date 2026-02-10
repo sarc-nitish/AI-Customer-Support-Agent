@@ -1,20 +1,30 @@
+import re
 from typing import Literal, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
 from backend.agent.agent_logic import build_order_id_prompt, handle_user_request
 from backend.agent.intents import (
+    CANCEL_REASON,
     CANCEL_ORDER,
+    CHECK_STATUS,
+    DELIVERY_ETA,
+    HUMAN_SUPPORT,
+    REFUND_REQUEST,
+    RETURN_REASON,
+    SUPPORT_CONTACT,
     UNKNOWN,
     WHY_FOLLOWUP,
     detect_intent,
     extract_order_id,
+    is_indirect_order_reference,
     needs_order_id,
     normalize_order_id,
 )
 from backend.agent.language import HINGLISH, choose_text, detect_language_style
 from backend.database.db import (
     get_latest_chat_log,
+    get_recent_chat_logs,
     get_order,
     get_refund_policy,
     log_chat_interaction,
@@ -35,6 +45,28 @@ class ChatGraphState(TypedDict, total=False):
 
 
 RouteName = Literal["why_followup", "needs_order_id", "unknown", "known"]
+_PENDING_SEPARATOR = "::"
+_CONTACT_INPUT_PATTERN = re.compile(r"\+?\d[\d\-\s]{7,16}\d")
+
+
+def _split_pending_intent(pending_intent: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    cleaned = normalize_order_id(pending_intent)
+    if not cleaned:
+        return None, None
+    if _PENDING_SEPARATOR not in cleaned:
+        return cleaned, None
+    intent, order_id = cleaned.split(_PENDING_SEPARATOR, 1)
+    return intent, normalize_order_id(order_id)
+
+
+def _is_simple_negation(message: str) -> bool:
+    text = (message or "").lower().strip()
+    tokens = re.findall(r"[a-zA-Z']+", text)
+    if not tokens:
+        return False
+    if len(tokens) > 2:
+        return False
+    return any(token in {"no", "nope", "nah", "nahi", "nhi", "na"} for token in tokens)
 
 
 def build_why_followup_response(language_style: str) -> str:
@@ -60,6 +92,8 @@ def build_why_followup_response(language_style: str) -> str:
     if last_intent == CANCEL_ORDER and (
         "not eligible for cancellation" in last_response
         or "cancellation ke liye eligible nahi" in last_response
+        or "cannot be cancelled" in last_response
+        or "cancel nahi ho sakta" in last_response
     ):
         order = get_order(last_order_id) if last_order_id else None
         if order:
@@ -69,11 +103,27 @@ def build_why_followup_response(language_style: str) -> str:
                     language_style,
                     (
                         f"Order {last_order_id} is already delivered, so it cannot be cancelled now. "
-                        "You can raise a return/refund request if eligible."
+                        "You can raise a return/refund request if eligible, or apply for exchange. "
+                        "If you are not satisfied, I can connect you with customer support."
                     ),
                     (
                         f"Order {last_order_id} already deliver ho chuka hai, isliye ab cancel nahi ho sakta. "
-                        "Agar eligible ho to return/refund request raise kar sakte ho."
+                        "Agar eligible ho to return/refund request raise kar sakte ho, ya exchange ke liye apply kar sakte ho. "
+                        "Agar aap satisfied nahi hain to main aapko customer support se connect kar sakta hoon."
+                    ),
+                )
+            if status == "return_requested":
+                return choose_text(
+                    language_style,
+                    (
+                        f"Order {last_order_id} cannot be cancelled because a return/refund request is already in progress. "
+                        "Please wait until the current request is completed. "
+                        "If you are not satisfied, I can connect you with customer support."
+                    ),
+                    (
+                        f"Order {last_order_id} cancel nahi ho sakta kyunki return/refund request already process me hai. "
+                        "Current request complete hone tak please wait karein. "
+                        "Agar aap satisfied nahi hain to main aapko customer support se connect kar sakta hoon."
                     ),
                 )
             if status in {"shipped", "out_for_delivery"}:
@@ -81,11 +131,13 @@ def build_why_followup_response(language_style: str) -> str:
                     language_style,
                     (
                         f"Order {last_order_id} is already in shipping stage ({status}), "
-                        "so cancellation is no longer available."
+                        "so cancellation is no longer available. "
+                        "If you are not satisfied, I can connect you with customer support."
                     ),
                     (
                         f"Order {last_order_id} shipping stage me hai ({status}), "
-                        "isliye cancellation ab available nahi hai."
+                        "isliye cancellation ab available nahi hai. "
+                        "Agar aap satisfied nahi hain to main aapko customer support se connect kar sakta hoon."
                     ),
                 )
             if status == "cancelled":
@@ -110,12 +162,62 @@ def build_why_followup_response(language_style: str) -> str:
 def _detect_context(state: ChatGraphState) -> ChatGraphState:
     message = state["message"]
     language_style = detect_language_style(message)
+    if state.get("pending_intent") and not re.search(r"[A-Za-z\u0900-\u097F]", message):
+        last_log = get_latest_chat_log()
+        if last_log and last_log.get("language") in {"english", "hinglish"}:
+            language_style = last_log["language"]
     intent = detect_intent(message)
     provided_order_id = normalize_order_id(state.get("provided_order_id"))
-    order_id = provided_order_id or extract_order_id(message)
+    pending_base, pending_order_id = _split_pending_intent(state.get("pending_intent"))
+    extracted_order_id = extract_order_id(message)
+    order_id = provided_order_id or pending_order_id or extracted_order_id
+    looks_like_contact_input = bool(_CONTACT_INPUT_PATTERN.search(message))
 
-    if intent == UNKNOWN and state.get("pending_intent") and order_id:
-        intent = state["pending_intent"]
+    if intent == UNKNOWN and not pending_base and _is_simple_negation(message):
+        last_log = get_latest_chat_log()
+        if last_log:
+            last_intent = (last_log.get("intent") or "").strip().upper()
+            if last_intent in {CHECK_STATUS, CANCEL_ORDER, REFUND_REQUEST, DELIVERY_ETA}:
+                intent = last_intent
+                order_id = None
+
+    if intent == UNKNOWN and not pending_base and is_indirect_order_reference(message):
+        recent_logs = get_recent_chat_logs(limit=8)
+        recent_order_ids = []
+        seen = set()
+        for entry in recent_logs:
+            oid = (entry.get("order_id") or "").strip()
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            recent_order_ids.append(oid)
+
+        last_log = recent_logs[0] if recent_logs else get_latest_chat_log()
+        if last_log:
+            last_intent = (last_log.get("intent") or "").strip().upper()
+            if last_intent and last_intent not in {UNKNOWN, WHY_FOLLOWUP}:
+                intent = last_intent
+
+        if not order_id and len(recent_order_ids) == 1:
+            order_id = recent_order_ids[0]
+
+    if pending_base in {CANCEL_REASON, RETURN_REASON, SUPPORT_CONTACT}:
+        # Keep pending follow-up only when user did not clearly switch to a new intent.
+        if pending_base in {CANCEL_REASON, RETURN_REASON}:
+            if intent == UNKNOWN:
+                intent = pending_base
+        elif pending_base == SUPPORT_CONTACT:
+            if intent in {UNKNOWN, HUMAN_SUPPORT} or looks_like_contact_input:
+                order_id = provided_order_id or pending_order_id
+                intent = SUPPORT_CONTACT
+    elif pending_base:
+        if needs_order_id(pending_base):
+            if order_id and intent == UNKNOWN:
+                intent = pending_base
+            elif not order_id and intent == UNKNOWN:
+                intent = pending_base
+        elif intent == UNKNOWN:
+            intent = pending_base
 
     return {
         "language_style": language_style,
@@ -126,12 +228,9 @@ def _detect_context(state: ChatGraphState) -> ChatGraphState:
 
 def _route_after_context(state: ChatGraphState) -> RouteName:
     intent = state["intent"]
-    order_id = state.get("order_id")
 
     if intent == WHY_FOLLOWUP:
         return "why_followup"
-    if needs_order_id(intent) and not order_id:
-        return "needs_order_id"
     if intent == UNKNOWN:
         return "unknown"
     return "known"
@@ -178,8 +277,8 @@ def _unknown_intent_node(state: ChatGraphState) -> ChatGraphState:
     else:
         response_text = choose_text(
             language_style,
-            "I'm not sure how to help with that. Try asking about order status, cancellation, delivery timeline, refunds, or customer support.",
-            "Main isme sure nahi hoon. Aap order status, cancellation, delivery timeline, refund, ya customer support ke baare me puch sakte ho.",
+            "I'm not sure how to help with that. Try asking about order status, cancellation, return/refund, exchange, or customer support.",
+            "Main isme sure nahi hoon. Aap order status, cancellation, return/refund, exchange, ya customer support ke baare me puch sakte ho.",
         )
 
     return {
@@ -190,14 +289,16 @@ def _unknown_intent_node(state: ChatGraphState) -> ChatGraphState:
 
 
 def _known_intent_node(state: ChatGraphState) -> ChatGraphState:
+    outcome = handle_user_request(
+        state["intent"],
+        state.get("order_id"),
+        state["language_style"],
+        state["message"],
+    )
     return {
-        "response_text": handle_user_request(
-            state["intent"],
-            state.get("order_id"),
-            state["language_style"],
-        ),
-        "needs_order_id": False,
-        "pending_intent_out": None,
+        "response_text": outcome["response"],
+        "needs_order_id": bool(outcome.get("needs_order_id", False)),
+        "pending_intent_out": outcome.get("pending_intent"),
     }
 
 

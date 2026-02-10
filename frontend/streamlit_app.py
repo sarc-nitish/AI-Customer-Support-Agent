@@ -10,6 +10,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.append(str(ROOT_DIR))
 
 API_URL = "http://localhost:8000/chat"
+PENDING_HINTS = {
+    "SUPPORT_CONTACT": "📞 Please enter your contact number to connect with customer support.",
+}
 
 
 def call_backend(message: str, pending_intent: str | None) -> dict:
@@ -21,6 +24,17 @@ def call_backend(message: str, pending_intent: str | None) -> dict:
     req = request.Request(API_URL, data=data, headers={"Content-Type": "application/json"})
     with request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def get_pending_hint(pending_intent: str) -> str:
+    if pending_intent.startswith("CANCEL_REASON::"):
+        return "📝 Please share the cancellation reason to continue."
+    if pending_intent.startswith("RETURN_REASON::"):
+        return "📝 Please share the return/refund reason to continue."
+    return PENDING_HINTS.get(
+        pending_intent,
+        "📋 Please enter your order ID to continue this request.",
+    )
 
 
 st.set_page_config(
@@ -222,7 +236,7 @@ if "pending_intent" not in st.session_state:
 
 if st.session_state.pending_intent:
     st.markdown(
-        '<div class="hint">📋 Please enter your order ID to continue this request.</div>',
+        f'<div class="hint">{get_pending_hint(st.session_state.pending_intent)}</div>',
         unsafe_allow_html=True,
     )
 
@@ -247,10 +261,7 @@ if message:
             st.markdown(reply)
             st.session_state.history.append({"role": "assistant", "content": reply})
 
-            if response.get("needs_order_id"):
-                st.session_state.pending_intent = response.get("pending_intent")
-            else:
-                st.session_state.pending_intent = None
+            st.session_state.pending_intent = response.get("pending_intent")
         except error.URLError:
             backend_error = "❌ Backend not reachable. Please ensure FastAPI is running on http://localhost:8000"
             st.error(backend_error)
