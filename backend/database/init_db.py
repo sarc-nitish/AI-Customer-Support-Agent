@@ -32,6 +32,27 @@ def _ensure_orders_columns(conn: sqlite3.Connection) -> None:
     }
     if "expected_delivery" not in columns:
         conn.execute("ALTER TABLE orders ADD COLUMN expected_delivery TEXT")
+    if "ordered_at" not in columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN ordered_at TEXT")
+    if "product_name" not in columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN product_name TEXT")
+    if "refund_initiated_at" not in columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN refund_initiated_at TEXT")
+
+
+def _ensure_tickets_columns(conn: sqlite3.Connection) -> None:
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(tickets)").fetchall()
+    }
+    if "contact_number" not in columns:
+        conn.execute("ALTER TABLE tickets ADD COLUMN contact_number TEXT")
+    if "priority" not in columns:
+        conn.execute("ALTER TABLE tickets ADD COLUMN priority TEXT")
+    if "escalation_reason" not in columns:
+        conn.execute("ALTER TABLE tickets ADD COLUMN escalation_reason TEXT")
+    if "created_at" not in columns:
+        conn.execute("ALTER TABLE tickets ADD COLUMN created_at TEXT")
 
 
 def init_db() -> None:
@@ -46,7 +67,10 @@ def init_db() -> None:
                 payment_status TEXT,
                 can_cancel TEXT,
                 can_refund TEXT,
-                expected_delivery TEXT
+                expected_delivery TEXT,
+                ordered_at TEXT,
+                product_name TEXT,
+                refund_initiated_at TEXT
             )
             """
         )
@@ -65,10 +89,15 @@ def init_db() -> None:
                 ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_id TEXT,
                 issue TEXT,
-                status TEXT
+                status TEXT,
+                contact_number TEXT,
+                priority TEXT DEFAULT 'normal',
+                escalation_reason TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+        _ensure_tickets_columns(conn)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_logs (
@@ -84,31 +113,75 @@ def init_db() -> None:
         )
 
         orders = [
-            ("12345", "Nitish", "delivered", "paid", "no", "yes", "2026-02-01"),
-            ("67890", "Rahul", "shipped", "paid", "yes", "no", "2026-02-12"),
-            ("11111", "Aman", "placed", "paid", "yes", "yes", "2026-02-14"),
-            ("22222", "Priya", "processing", "paid", "yes", "yes", "2026-02-16"),
-            ("33333", "Sneha", "shipped", "paid", "no", "no", "2026-02-11"),
-            ("44444", "Vikram", "out_for_delivery", "paid", "no", "no", "2026-02-10"),
-            ("55555", "Karan", "cancelled", "refund_initiated", "no", "yes", None),
-            ("66666", "Aarti", "returned", "refunded", "no", "no", None),
-            ("77777", "Rohit", "placed", "pending", "yes", "no", "2026-02-18"),
-            ("88888", "Neha", "delivered", "cod_paid", "no", "no", "2026-02-03"),
+            ("12345", "Nitish", "delivered", "paid", "no", "yes", "2026-02-01", "2026-01-25", "Wireless Earbuds", None),
+            ("67890", "Rahul", "shipped", "paid", "yes", "no", "2026-02-12", "2026-02-08", "Running Shoes", None),
+            ("11111", "Aman", "placed", "paid", "yes", "yes", "2026-02-14", "2026-02-09", "Gaming Mouse", None),
+            ("22222", "Priya", "processing", "paid", "yes", "yes", "2026-02-16", "2026-02-09", "Bluetooth Speaker", None),
+            ("33333", "Sneha", "shipped", "paid", "no", "no", "2026-02-11", "2026-02-07", "Skin Care Kit", None),
+            ("44444", "Vikram", "out_for_delivery", "paid", "no", "no", "2026-02-10", "2026-02-08", "Smart Watch", None),
+            ("55555", "Karan", "cancelled", "refund_initiated", "no", "yes", None, "2026-01-30", "Laptop Stand", "2026-02-01"),
+            ("66666", "Aarti", "returned", "refunded", "no", "no", None, "2026-01-24", "Kitchen Mixer", None),
+            ("77777", "Rohit", "placed", "pending", "yes", "no", "2026-02-18", "2026-02-10", "Graphic T-Shirt", None),
+            ("88888", "Neha", "delivered", "cod_paid", "no", "no", "2026-02-03", "2026-01-29", "Phone Case", None),
+            ("99901", "Nitish", "processing", "paid", "yes", "yes", "2026-02-15", "2026-02-09", "Travel Backpack", None),
+            ("99902", "Nitish", "shipped", "paid", "no", "no", "2026-02-12", "2026-02-08", "Sports Bottle", None),
+            ("99903", "Nitish", "delivered", "paid", "no", "yes", "2026-02-04", "2026-01-28", "USB-C Charger", None),
         ]
         conn.executemany(
             """
             INSERT INTO orders
-            (order_id, user_name, status, payment_status, can_cancel, can_refund, expected_delivery)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(order_id) DO UPDATE SET
-                user_name = excluded.user_name,
-                status = excluded.status,
-                payment_status = excluded.payment_status,
-                can_cancel = excluded.can_cancel,
-                can_refund = excluded.can_refund,
-                expected_delivery = excluded.expected_delivery
+            (order_id, user_name, status, payment_status, can_cancel, can_refund, expected_delivery, ordered_at, product_name, refund_initiated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(order_id) DO NOTHING
             """,
             orders,
+        )
+        conn.executemany(
+            """
+            UPDATE orders
+            SET product_name = ?
+            WHERE order_id = ? AND (product_name IS NULL OR product_name = 'General Product')
+            """,
+            [(row[8], row[0]) for row in orders],
+        )
+        conn.executemany(
+            """
+            UPDATE orders
+            SET refund_initiated_at = ?
+            WHERE order_id = ? AND lower(payment_status) = 'refund_initiated'
+                  AND (refund_initiated_at IS NULL OR refund_initiated_at = date('now'))
+            """,
+            [(row[9], row[0]) for row in orders if row[9]],
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET ordered_at = COALESCE(ordered_at, expected_delivery, date('now'))
+            WHERE ordered_at IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET product_name = COALESCE(product_name, 'General Product')
+            WHERE product_name IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET refund_initiated_at = CASE
+                WHEN lower(payment_status) = 'refund_initiated' THEN COALESCE(refund_initiated_at, date(ordered_at, '+2 day'), date('now'))
+                ELSE NULL
+            END
+            """
+        )
+        conn.execute(
+            """
+            UPDATE tickets
+            SET priority = COALESCE(priority, 'normal'),
+                created_at = COALESCE(created_at, datetime('now'))
+            """
         )
 
         existing_policy = conn.execute(
